@@ -1,0 +1,363 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Qwen3.8-Flash-Next 单 DGX Spark 超快部署方案解读 — Hibana Ultrafast Recipe</title>
+<style>
+  :root {
+    --ink: #1a2332; --sub: #5a6a7e; --line: #dde4ec; --bg: #f7f9fb; --card: #ffffff;
+    --accent: #0b6e4f; --accent2: #14539a; --warn-bg: #fff7e6; --warn-line: #e6a817;
+    --code-bg: #f0f3f7; --good: #0b6e4f; --bad: #b3261e;
+  }
+  * { box-sizing: border-box; }
+  body { font-family: "Noto Sans CJK SC", "Source Han Sans SC", "PingFang SC", "Microsoft YaHei", sans-serif;
+         color: var(--ink); background: var(--bg); margin: 0; line-height: 1.75; }
+  .wrap { max-width: 1080px; margin: 0 auto; padding: 32px 28px 80px; }
+  header { border-bottom: 3px solid var(--accent); padding-bottom: 18px; margin-bottom: 28px; }
+  h1 { font-size: 26px; margin: 0 0 8px; }
+  .meta { color: var(--sub); font-size: 13.5px; }
+  h2 { font-size: 21px; margin: 46px 0 14px; padding-left: 12px; border-left: 5px solid var(--accent); }
+  h3 { font-size: 17px; margin: 28px 0 10px; color: var(--accent2); }
+  p { margin: 10px 0; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 18px 22px; margin: 16px 0; }
+  .warn { background: var(--warn-bg); border-left: 4px solid var(--warn-line); border-radius: 6px; padding: 12px 18px; margin: 14px 0; }
+  .keybox { background: #eef6f2; border-left: 4px solid var(--accent); border-radius: 6px; padding: 12px 18px; margin: 14px 0; }
+  table { border-collapse: collapse; width: 100%; margin: 14px 0; font-size: 14px; background: var(--card); }
+  th, td { border: 1px solid var(--line); padding: 7px 11px; text-align: left; vertical-align: top; }
+  th { background: #eef2f7; font-weight: 600; }
+  td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
+  .good { color: var(--good); font-weight: 600; } .bad { color: var(--bad); font-weight: 600; }
+  code { background: var(--code-bg); border-radius: 4px; padding: 1px 6px; font-family: "JetBrains Mono", "Noto Sans Mono CJK SC", monospace; font-size: 13px; }
+  pre { background: #10151d; color: #d8e0ea; border-radius: 8px; padding: 14px 18px; overflow-x: auto; font-size: 13px; line-height: 1.6; }
+  pre code { background: none; color: inherit; padding: 0; }
+  figure { margin: 22px 0; background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 16px; }
+  figcaption { color: var(--sub); font-size: 13px; text-align: center; margin-top: 8px; }
+  svg text { font-family: inherit; }
+  .toc { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 16px 24px; }
+  .toc ol { margin: 6px 0; padding-left: 22px; }
+  .toc a { color: var(--accent2); text-decoration: none; }
+  .small { font-size: 13px; color: var(--sub); }
+  footer { margin-top: 60px; padding-top: 16px; border-top: 1px solid var(--line); color: var(--sub); font-size: 13px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<header>
+  <h1>Qwen3.8-Flash-Next 单 DGX Spark「Ultrafast」部署方案解读</h1>
+  <div class="meta">仓库：prestonlogan/Qwen3.8-Flash-Next-Single-DGX-Spark-Ultrafast（v1.4.0，2026-11-30）· 引擎：Hibana v0.1.0（d474b74）+ 16 个补丁 ·
+  部署目标机：本机 DGX Spark（GB10 / 121 GiB 统一内存 / driver 580.178.04 / CUDA 13.0）· 文档编写于部署下载阶段，2026-12-01</div>
+</header>
+
+<div class="toc">
+  <b>目录</b>
+  <ol>
+    <li><a href="#s1">一句话总结与本机构成对比</a></li>
+    <li><a href="#s2">硬件背景：为什么 DGX Spark 上解码是「带宽游戏」</a></li>
+    <li><a href="#s3">核心引擎 Hibana：fast 档的构成与消融数据</a></li>
+    <li><a href="#s4">本仓库的 16 个补丁：四大主题</a></li>
+    <li><a href="#s5">最重要的经验：验证宽松度是速度/质量的第一杠杆</a></li>
+    <li><a href="#s6">部署架构：Compose 两个服务与自愈机制</a></li>
+    <li><a href="#s7">性能基线：速度与质量</a></li>
+    <li><a href="#s8">本机实际部署记录与日常操作</a></li>
+    <li><a href="#s9">局限、坑与参考文献</a></li>
+  </ol>
+</div>
+
+<h2 id="s1">1. 一句话总结与本机构成对比</h2>
+<p>这个仓库做的事：在<strong>一台</strong> DGX Spark（GB10，约 250 GB/s 可用内存带宽）上，把 Qwen3.8-Flash-Next（大 MoE + 混合线性注意力的多模态模型）的单流解码速度从典型 vLLM/TensorFold 配方（NVFP4 + MTP，约 <strong>46.6 tok/s</strong>）提到 <strong>144.1 tok/s（约 3.1 倍）</strong>，并补上上游引擎缺失的<strong>图像输入</strong>。手段是把康奈尔大学 Huggingface 研究组风格的新推理引擎 <strong>Hibana</strong> 的 <code>fast</code> 档（3-bit 校准专家权重 + MTP 投机解码）设为默认，再叠加 16 个自己写的补丁：蒸馏草稿头、GB10 定制 kernel、CUDA 图内旁路流并行、长上下文引导草稿、重复守卫等。</p>
+
+<table>
+  <tr><th>指标（温度 0，thinking 开）</th><th class="num">典型配方 (TensorFold, NVFP4+MTP)</th><th class="num">Hibana exact</th><th class="num">本方案 v1.4.0 (fast+图像)</th></tr>
+  <tr><td>英文散文，单请求</td><td class="num">46.6</td><td class="num">45.2</td><td class="num good">144.1</td></tr>
+  <tr><td>代码，单请求</td><td class="num">58.3</td><td class="num">50.7</td><td class="num good">164.2</td></tr>
+  <tr><td>看图写散文，单请求</td><td class="num">不支持图像</td><td class="num">不支持图像</td><td class="num good">118.4</td></tr>
+  <tr><td>4 并发请求合计</td><td class="num">97.3</td><td class="num">96.6</td><td class="num good">337.4</td></tr>
+  <tr><td>采样的（temp 1.0）散文 / 代码 / 4并发</td><td class="num">—</td><td class="num">—</td><td class="num">109.0 / 123.4 / 208.9</td></tr>
+</table>
+
+<div class="warn"><b>与本机刚停掉的服务的关系：</b>本机原来跑的正是「典型配方」一侧——<code>qwen38-flash-dgx:v0.33</code> 容器里的 <b>vLLM</b>（NVFP4 checkpoint + MTP 投机解码 + fp8 KV，max-model-len 500K，端口 18300）。换到本方案后模型相同（RadixArk NVFP4 checkpoint 复用同一份本地缓存）、API 同为 OpenAI 兼容（端口换为 <b>8888</b>，另支持 Anthropic 风格），速度预期提升约 3 倍；代价是 <code>fast</code> 档对专家权重做了 3-bit 有损近似（见 §5、§7 的质量数据）。两者共用 8888/18300 不同端口可并存，但统一内存只有一份，同时服务会互相挤爆，一次只跑一个。</div>
+
+<h2 id="s2">2. 硬件背景：为什么 DGX Spark 上解码是「带宽游戏」</h2>
+<p>GB10 采用 LPDDR5X 统一内存，理论带宽 <strong>273 GB/s</strong>，可用约 <strong>250 GB/s</strong>。批大小为 1 的自回归解码中，每生成一个 token 的耗时由「这个 token 要从内存搬运多少字节的权重」决定，算力根本吃不满。仓库从 Hibana 源码和 checkpoint manifest 反推出了每轮（round）的字节账：</p>
+
+<table>
+  <tr><th>组件（fast 档，3-bit 形式）</th><th class="num">每轮读取 GB</th></tr>
+  <tr><td>主干、共享专家、逐层嵌入（W3 形式）</td><td class="num">~2.295</td></tr>
+  <tr><td>普通前向（每层 10 个路由专家，无投机）</td><td class="num">~3.26</td></tr>
+  <tr><td>验证轮：每层路由专家并集 16 个</td><td class="num">~3.84</td></tr>
+  <tr><td>验证轮：每层路由专家并集 27 个</td><td class="num">~4.90</td></tr>
+  <tr><td>一次 MTP 草稿步（FP8 主体 + 2-bit 短名单头 + FP8 重打分）</td><td class="num">~0.323</td></tr>
+  <tr><td><b>完整一轮：8 个草稿 + 1 次验证</b></td><td class="num"><b>6.42–7.48</b></td></tr>
+</table>
+
+<figure>
+<svg viewBox="0 0 960 300" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="速度天花板模型">
+  <text x="20" y="26" font-size="15" font-weight="bold" fill="#1a2332">250 GB/s 下的速度天花板：每轮字节 ÷ 每轮净输出 token</text>
+  <line x1="70" y1="250" x2="920" y2="250" stroke="#c6cfda" stroke-width="1.5"/>
+  <!-- bars: ceiling tok/s: 77, 108, 144, 180, 152 -->
+  <g font-size="12.5" text-anchor="middle">
+    <rect x="100" y="182" width="120" height="68" fill="#8fa8c8"/>
+    <text x="160" y="172" fill="#1a2332" font-weight="bold">~77</text>
+    <text x="160" y="270" fill="#5a6a7e">无投机</text>
+    <text x="160" y="286" fill="#5a6a7e">3.26GB / 1 tok</text>
+
+    <rect x="270" y="155" width="120" height="95" fill="#5b8bc0"/>
+    <text x="330" y="145" fill="#1a2332" font-weight="bold">~108</text>
+    <text x="330" y="270" fill="#5a6a7e">8草稿 中2</text>
+    <text x="330" y="286" fill="#5a6a7e">6.95GB / 3 tok</text>
+
+    <rect x="440" y="124" width="120" height="126" fill="#2f6fb0"/>
+    <text x="500" y="114" fill="#1a2332" font-weight="bold">~144</text>
+    <text x="500" y="270" fill="#5a6a7e">8草稿 中3</text>
+    <text x="500" y="286" fill="#5a6a7e">6.95GB / 4 tok</text>
+
+    <rect x="610" y="93" width="120" height="157" fill="#0b6e4f"/>
+    <text x="670" y="83" fill="#1a2332" font-weight="bold">~180</text>
+    <text x="670" y="270" fill="#5a6a7e">8草稿 中4</text>
+    <text x="670" y="286" fill="#5a6a7e">6.95GB / 5 tok</text>
+
+    <rect x="780" y="117" width="120" height="133" fill="#7d5ba6"/>
+    <text x="840" y="107" fill="#1a2332" font-weight="bold">~152</text>
+    <text x="840" y="270" fill="#5a6a7e">自适应3.6草稿 中2</text>
+    <text x="840" y="286" fill="#5a6a7e">4.9GB / 3 tok</text>
+  </g>
+</svg>
+<figcaption>速度 ≈ 250 GB/s ÷ 每轮字节 × 每轮净输出。起点实测 91–97 tok/s（每轮约 3 token，即 165–220 GB/s 有效带宽），因此只有三条路：每轮留住更多草稿（验证规则）、每轮读更少字节（更小的专家并集/更便宜的草稿）、每轮少浪费 launch 开销（CUDA 图）。</figcaption>
+</figure>
+
+<p>一轮的耗时剖面（profiled）：<strong>草稿约 9–10 ms，验证约 26–30 ms，接受/拒绝约 1.6 ms</strong>——验证占大头，而验证的瓶颈是读取被选中的专家。一个反直觉的点：<strong>上下文长度几乎不增加每轮字节</strong>（NVFP4 KV + BF16 索引键约 0.8 KB/token，25K token 也只有 ~21 MB；稀疏索引器把注意力位置限制在 ~2K，36 层 Gated DeltaNet 状态是定长的）。长上下文变慢的原因出在接受率与每轮开销，不是字节。另注意 Hibana 启动日志打印的「每 token 5.38 GB」是错的——它在换成更小的 3-bit 矩阵之前统计，按 FP8 主干算的。</p>
+
+<h2 id="s3">3. 核心引擎 Hibana：fast 档的构成与消融数据</h2>
+<p><a href="https://github.com/sharar-project/hibana">Hibana</a> 是康奈尔 Abdelfattah Lab 面向 GB10 的推理引擎（Apache-2.0，有 <a href="https://arxiv.org/abs/2611.10469">arXiv 论文</a>）。速度大头来自它的 <code>fast</code> 档本身，不是本仓库——作者论文的单请求消融（累加顺序，Flash-Next）：</p>
+
+<table>
+  <tr><th>叠加技术</th><th class="num">增益</th></tr>
+  <tr><td>基线：无投机解码</td><td class="num">27.9 tok/s</td></tr>
+  <tr><td>+ MTP 投机解码（checkpoint 自带的多 token 预测头）</td><td class="num">+97%</td></tr>
+  <tr><td>+ 3-bit 校准权重（每权重约 3.25 bit 含 scale，对比 NVFP4 的 4.5 bit）</td><td class="num">+43%</td></tr>
+  <tr><td>+ 专家共享（草稿在验证轮复用同一套专家，压缩并集）</td><td class="num">+32%</td></tr>
+  <tr><td>+ 自适应草稿长度（多数轮只提 3–4 个草稿）</td><td class="num">+5%</td></tr>
+  <tr><td>+ 2-bit 草稿头短名单 + 高精度重打分</td><td class="num">+3%</td></tr>
+  <tr><td>+ 放宽验证 + 末轮 cache 优化</td><td class="num">+1% / +5%</td></tr>
+  <tr><td><b>合计</b></td><td class="num"><b>27.9 → 119.6 tok/s</b></td></tr>
+</table>
+
+<div class="keybox"><b>fast 档的本质：</b>512 个路由专家以校准过的 3-bit 副本提供（独立下载 ~51 GB 的 <code>yemara/…-sharar-w3-qad</code> checkpoint，QAD 即量化感知微调校准），主干（注意力/GDN 投影、词表头、共享专家）也换成 3-bit 副本，因此每 token 读字节大幅下降；输出对原 NVFP4 checkpoint 是<strong>有损</strong>的。要无损输出用 <code>PROFILE=exact</code>（约 47 tok/s）。</div>
+
+<h2 id="s4">4. 本仓库的 16 个补丁：四大主题</h2>
+<p>全部补丁按序打在 Hibana <code>d474b74</code>（v0.1.0）上，构建镜像时生效（Dockerfile 内 <code>git apply</code> + 校验 grep）。按主题分组：</p>
+
+<h3>4.1 图像输入（0002 / 0003）——上游不支持，本仓库补齐</h3>
+<p>checkpoint 自带 Qwen 视觉塔，但上游 Hibana 只对 Nemotron/Bolt 加载图像。patch 0002 加载视觉塔与投影器（BF16，0.84 GiB + 1 GiB 编码 workspace）、在聊天模板里展开图像占位符、在注意力与稀疏索引器里给图像 token 多模态位置（M-RoPE）、用图像摘要做缓存隔离。patch 0003 分两步解决「带图请求掉到 eager 逐 token」的问题：</p>
+<figure>
+<svg viewBox="0 0 960 210" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="图像解码四步提速">
+  <g font-size="13" text-anchor="middle">
+    <rect x="40" y="110" width="160" height="60" fill="#b3261e" opacity="0.85"/><text x="120" y="145" fill="#fff" font-weight="bold">~36 tok/s</text><text x="120" y="192" fill="#5a6a7e">仅加载视觉塔</text><text x="120" y="95" fill="#1a2332">patch 0002</text>
+    <path d="M215 140 h40 l-8 -8 m8 8 l-8 8" stroke="#5a6a7e" stroke-width="2" fill="none"/>
+    <rect x="270" y="80" width="160" height="90" fill="#c07a1e" opacity="0.9"/><text x="350" y="130" fill="#fff" font-weight="bold">~71 tok/s</text><text x="350" y="192" fill="#5a6a7e">+ 图像请求走 MTP 投机</text><text x="350" y="65" fill="#1a2332">patch 0003 前半</text>
+    <path d="M445 140 h40 l-8 -8 m8 8 l-8 8" stroke="#5a6a7e" stroke-width="2" fill="none"/>
+    <rect x="500" y="52" width="160" height="118" fill="#2f6fb0"/><text x="580" y="116" fill="#fff" font-weight="bold">~91 tok/s</text><text x="580" y="192" fill="#5a6a7e">+ 图像批重放 CUDA 图</text><text x="580" y="37" fill="#1a2332">patch 0003 后半</text>
+    <path d="M675 140 h40 l-8 -8 m8 8 l-8 8" stroke="#5a6a7e" stroke-width="2" fill="none"/>
+    <rect x="730" y="40" width="160" height="130" fill="#0b6e4f"/><text x="810" y="110" fill="#fff" font-weight="bold">~101–118 tok/s</text><text x="810" y="192" fill="#5a6a7e">+ 后续版本优化 ≈ 追平文本</text><text x="810" y="25" fill="#1a2332">v1.2–v1.4</text>
+  </g>
+</svg>
+<figcaption>图像请求曾比文本慢 3 倍（eager 每轮多 ~6–9 ms launch 开销）。给图像行独立的 rotary/压缩位置缓冲后，图像散文达到文本的 95%+。图像只支持请求内联 base64（≤32 MiB/张、≤100 张，服务端不抓取 URL）。</figcaption>
+</figure>
+<p class="small">值得一提的坑：早期版本从重建的 tokenizer 里丢了 Qwen 的视觉 special token，导致 thinking token id 位移、所有回复为空——现在有回归测试锁死纯文本 special token id。</p>
+
+<h3>4.2 v1.1 速度栈（0004）+ 草稿词表短名单 —— 默认 TUNING=v1.1 时生效</h3>
+<ul>
+  <li><b>蒸馏 MTP 草稿头</b>（1.2 GB，SHA-256 校验）：不学 checkpoint 的原 MTP 头，而是蒸馏「这个 3-bit 模型自己会选什么」，草稿命中率更高；草稿头的 512 专家也是 3-bit。</li>
+  <li><b>GB10 定制 kernel</b>：HyperConnection 混合、split-K 稀疏注意力、3-bit GEMM 几何、路由重归一化、启动时 2K/4K prefill warmup。</li>
+  <li><b>重复守卫</b>：只在真循环时截断（≥64 token 的周期重复，或长窗口 n-gram 新颖度过低），认识代码围栏与工具调用，不误伤长链接列表；v1.3.0（0008）进一步保证不在含工具参数的投机轮中间截断。被截断的 run 以 <code>finish_reason=stop</code> 结束。</li>
+  <li><b>晚段 <code>&lt;/think&gt;</code> 偏置</b>：从 max_tokens 的 40% 起逐渐加压，70% 时收紧，保证长思考最终会给出答案。</li>
+  <li><b>草稿词表短名单 <code>DRAFT_VOCAB</code></b>（v1.1 默认 98,304 行；stock 为 131,072）：草稿头只给最常见的词打过分（验证仍用全词表），英文/代码 +3~10%。<b>非英文文本（含中文）命中率下降，官方建议非英文流量为主时设 0</b>——实测斯洛伐克语 86.5 vs 70.1 tok/s，而英文相反（115.0 vs 130.5）。</li>
+</ul>
+
+<h3>4.3 长上下文（0005）：目标模型引导的草稿注意力</h3>
+<p>上下文超过 65,536 token 后，MTP 草稿的注意力不再全量：保留最近 14,336 个 KV 页 + 由目标模型第 43 层验证时的稀疏注意力（QSA）页面选择挑出的 2,048 个远端页。同天受控 A/B：100K 实际解码 89.9→101.0，250K 74.4→<strong>100.4</strong> tok/s；固定文本 100K 复制 149.0→179.3（字节级一致）。简单的固定 16K 草稿窗口方案被否决（草稿快了但接受率掉更多）。</p>
+
+<h3>4.4 v1.4.0 CUDA 图内并行（0011–0016）与健壮性修复（0006–0010）</h3>
+<p>v1.4.0 的核心：在捕获的 CUDA 图里把互不依赖的计算放到旁路流上同时执行，且输出<b>逐位一致</b>——共享专家旁路于路由+专家计算（0012）、注意力 QKV 投影旁路于稀疏索引器（0014）、GDN 的 in_z/in_ba 投影旁路于验证卷积（0016，配 split-K 的 3-bit GEMM workspace）；再把草稿步成本降到 0.045（更深的轮内草稿）。对 v1.3.0：temp 0 散文 121.5→144.1，4 并发 273.5→337.4 tok/s。0011/0013/0015 是从上游 Hibana 回合的：门控采样接受（soft 接受只对模型 top-K 内、差距 M nats 内的草稿生效，默认 3:2.0）、更快的稀疏打分器（FP32 FMA 序，逐位一致）、舍入拒绝修正。</p>
+<p>健壮性修复：<b>0006</b> <code>&lt;/think&gt;</code> 是普通 token（id 248069），模型在推理里引用这个字面标签曾被误当思考结束导致空回答——现在思考内屏蔽该 token（除非前 token 以非围栏/行内代码/引号内换行结尾），解析器按 token id 终止思考。<b>0007</b> 可选的请求缺省 temperature/top_p。<b>0009</b> 首次 kernel 编译被打断留下的锁用 Linux 文件租约检测回收，不再卡死后续启动。<b>0010</b> 每个 HTTP 请求在响应发完后向 stdout 输出一行 JSON（TTFT、prefill ms、decode tok/s、spec 接受率、cached_tokens……），<code>/health /ready /metrics</code> 不记，<code>LOG_REQUESTS=0</code> 可关。</p>
+
+<h2 id="s5">5. 最重要的经验：验证宽松度是速度/质量的第一杠杆</h2>
+<p>仓库的 optimization-notes.md 记录了 5 天调优、8 小时速度马拉松（起始 88.5，结束最高 +90%）的完整过程，最有价值的是一堆「测出来但故意不发」的结果。投机解码每轮的收益 = 被验证保留的草稿数 × 单 token 字节摊薄，所以「接受规则」直接决定速度：</p>
+
+<h3>贪婪（temperature 0）接受：Hibana 规则为 top-K + margin</h3>
+<p>阶梯实测（stock 3:2.0 → 8:10.0）：88 → 127 tok/s。<strong>5:4.0 通过贪婪质量闸门（GSM8K 18/20、MBPP 18/20，基线 18/19）且 +14.7%</strong>，但作者因它没做过长思考 replay 而不敢设为默认；可以按请求试：<code>{"temperature":0,"accept_top_k":5,"accept_margin":4.0}</code>。</p>
+
+<h3>采样接受 <code>accept_soft</code>：漂亮数据下的陷阱（笔记自认「最有用的结果」）</h3>
+<p>temperature&gt;0 时接受概率乘 e^s。把 s 从 0.5 提到 3.0，每轮 token 从 ~3 涨到 5.2–6.3，各真实场景 +30~55%，并通过当时全部质量闸门（数学 54/60 vs 56/60、代码 55/60、工具冒烟、无循环）——发布到自己服务器上数小时后，一个真实 agentic 编码会话思考 25,573 token 后<b>没有给出答案也没有工具调用</b>：从 20% 处以微小变化的同一句话重复 150+ 次。回放研究（同一请求 32K token 上限）：</p>
+<table>
+  <tr><th>accept_soft</th><th class="num">轮次</th><th class="num">失败（无答案无工具）</th><th>失败形态</th><th class="num">解码 tok/s</th></tr>
+  <tr><td>0（精确采样）</td><td class="num">5</td><td class="num">1</td><td>过度计划到 token 上限（非重复）</td><td class="num">65–77</td></tr>
+  <tr class="good"><td>0.5（当时默认，推荐下限）</td><td class="num">5</td><td class="num">0</td><td>—</td><td class="num">90–102</td></tr>
+  <tr><td>1.0</td><td class="num">10</td><td class="num">2</td><td>改述式摇摆（“我来做/我们来做”轮换）</td><td class="num">109–131</td></tr>
+  <tr><td>2.0</td><td class="num">2</td><td class="num">1</td><td>摇摆循环（按规则提前终止）</td><td class="num">97–157</td></tr>
+  <tr><td>3.0</td><td class="num">6</td><td class="num">2</td><td>字面循环（一句 “OK, let's do it.” 重复 1,582 次）</td><td class="num">128–167</td></tr>
+</table>
+<p>事后加的主机侧重复守卫（第 k 次重复后降级到精确接受）也救不回来：n-gram 精确匹配抓不到改述式摇摆，且触发时文本已经漂移，严格采样并不会把它拉回工具调用。v1.4.0 的 3:2.0 门控下重试 2.0：采样散文升到 ~140 tok/s，但 300 项清单任务 5 次里 4 次循环、其中 2 次循环出现在可见回答里——再次否决。<b>结论：默认 0.35（v1.1）不要往上抬。</b></p>
+
+<h3>测出来但被否决的其它大项（§7 of notes）</h3>
+<table>
+  <tr><th>改动</th><th>速度</th><th>否决原因</th></tr>
+  <tr><td>专家预算（每层只保证读 12 个专家，keep=1/budget=12）</td><td class="num">+31%（全场最大原始增益）</td><td>贪婪闸门连败：GSM8K 15/20、MBPP 16–18/20</td></tr>
+  <tr><td>DFlash2 替代草稿器（PROPOSER=dflash2）</td><td class="num">−13%</td><td>探针显示同接受规则下两个草稿器等效——增益全在接受规则里，不在草稿器</td></tr>
+  <tr><td>KV 换 FP8（而非 NVFP4）</td><td class="num">短上下文 +8.6%</td><td>16K 以上更大 KV 抵消收益，长上下文容量减半</td></tr>
+  <tr><td>DeltaNet 状态 int8 / int4</td><td class="num">+4.7% / +7.7%</td><td>真实场景增益低于 3% 保留线 / MBPP −3</td></tr>
+  <tr><td>验证态快照恢复、GPU 上接受、草稿深 10、重打分 16→32 等</td><td class="num">−16%~±6%</td><td>变慢或噪声，共 16 项无收益</td></tr>
+</table>
+<div class="keybox"><b>方法论教训（作者原话提炼）：</b>① 1024-token 的短答案质量闸门看不见长思考失败——任何接受规则改动必须跑长 replay；② 3 次重叠区间不下结论（CUDA 图图像 n=3 看似噪声，n=6 实为 +26%）；③ 保留门槛（>3% + 冷启动复测）要先定好；④ 优先找可以按请求调的旋钮（accept_soft/top_k/margin），不必为阶梯实验重启 186 GB 模型；⑤ 别信引擎打印的字节数。</div>
+
+<h2 id="s6">6. 部署架构：Compose 两个服务与自愈机制</h2>
+<figure>
+<svg viewBox="0 0 960 430" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="compose 部署架构">
+  <style>
+    .bx { fill:#fff; stroke:#8fa8c8; stroke-width:1.5; rx:8; }
+    .lbl { font-size:13px; fill:#1a2332; font-weight:bold; }
+    .sub { font-size:11.5px; fill:#5a6a7e; }
+    .vol { fill:#eef6f2; stroke:#0b6e4f; }
+    .ar { stroke:#5a6a7e; stroke-width:1.6; fill:none; }
+  </style>
+  <rect class="bx" x="30" y="30" width="380" height="120" rx="8"/>
+  <text class="lbl" x="50" y="55">① download（一次性服务）</text>
+  <text class="sub" x="50" y="77">tools/download.sh → Hibana preflight 按钉定修订拉取：</text>
+  <text class="sub" x="50" y="95">· RadixArk NVFP4 主 checkpoint（135 GB，本机已有→复用）</text>
+  <text class="sub" x="50" y="113">· 3-bit 校准副本 yemara/…w3-qad（51 GB）+ 蒸馏草稿头（1.2 GB）</text>
+  <text class="sub" x="50" y="131">支持断点续传；已存在则跳过（no-op）</text>
+
+  <rect class="bx" x="550" y="30" width="380" height="150" rx="8"/>
+  <text class="lbl" x="570" y="55">② hibana（常驻服务，容器名 hibana-flashnext-vision）</text>
+  <text class="sub" x="570" y="77">tools/serve.sh 映射 .env → <tspan font-family="monospace">hibana serve flashnext</tspan></text>
+  <text class="sub" x="570" y="95">host 网络 :8888，OpenAI + Anthropic 双 API，无鉴权（留在内网）</text>
+  <text class="sub" x="570" y="113">thinking/工具调用/流式/图像输入；CONTEXT=262144；PARALLEL=4</text>
+  <text class="sub" x="570" y="131">SSD 前缀缓存层 on（DATA_DIR/ssd，默认 100 GiB）；HOST_FLOOR_GIB=12 内存地板</text>
+  <text class="sub" x="570" y="149">healthcheck 每 15s → tools/health.sh</text>
+  <text class="sub" x="570" y="167">引擎 503 → 主动退出 → RESTART=unless-stopped 拉起（~70s 恢复）</text>
+
+  <path class="ar" d="M410 90 h140"/><path d="M545 82 l10 8 l-10 8" fill="#5a6a7e"/>
+  <text class="sub" x="428" y="80">服务完成后放行</text>
+
+  <rect class="bx vol" x="30" y="220" width="280" height="120" rx="8"/>
+  <text class="lbl" x="50" y="245">卷：HF 缓存（只读挂载给 ②）</text>
+  <text class="sub" x="50" y="267">HF_CACHE=~/.cache/huggingface → /hf</text>
+  <text class="sub" x="50" y="285">本机 635 GB 缓存，主 checkpoint 139 GB 已在</text>
+  <text class="sub" x="50" y="303">HF_ENDPOINT=https://hf-mirror.com（本次新增）</text>
+  <text class="sub" x="50" y="321">HF_TOKEN 可选</text>
+
+  <rect class="bx vol" x="340" y="220" width="280" height="120" rx="8"/>
+  <text class="lbl" x="360" y="245">卷：DATA_DIR（读写）</text>
+  <text class="sub" x="360" y="267">~/.cache/hibana-flashnext → /data</text>
+  <text class="sub" x="360" y="285">w3-checkpoints/（3-bit 副本 + 草稿头）</text>
+  <text class="sub" x="360" y="303">ssd/ 前缀缓存层（NVMe，重启后热）</text>
+  <text class="sub" x="360" y="321">kernels/ → /root/.cache（torch/FlashInfer/Triton JIT）</text>
+
+  <rect class="bx" x="650" y="220" width="280" height="120" rx="8"/>
+  <text class="lbl" x="670" y="245">Hibana 内存策略</text>
+  <text class="sub" x="670" y="267">按当前空闲内存定 KV 池尺寸 →</text>
+  <text class="sub" x="670" y="285">服务时必须独占整机</text>
+  <text class="sub" x="670" y="303">内存低于 HOST_FLOOR_GIB/2 时</text>
+  <text class="sub" x="670" y="321">内存守卫直接停服自保</text>
+
+  <path class="ar" d="M170 220 v-15 h180 v-55"/><path class="ar" d="M480 220 v-35 h120"/><path class="ar" d="M790 220 v-40"/>
+  <text class="sub" x="50" y="390">启动序列：docker compose up -d --wait → ①（下载/校验 SHA-256）→ ②（模型加载 → kernel JIT（首次 ~2.5 min）→ CUDA 图捕获 → warmup）→ /ready 通过 → --wait 返回</text>
+</svg>
+<figcaption>compose.yaml（项目名 hibana-flashnext-vision）：download 以 <code>service_completed_successfully</code> 作为 hibana 的 depends_on 条件；hibana 用 tini 做 PID 1 保证 SIGTERM 排空能被送达，stop_grace_period 60s。</figcaption>
+</figure>
+<p>镜像构成：在 <code>nvidia/cuda:13.0.0-devel-ubuntu24.04</code> 上，git 钉住 Hibana commit → <code>uv sync --frozen</code>（torch 2.13 cu130 / FlashInfer 0.6.17 / Triton 3.7.1 锁版本环境）→ 依序打 16 个补丁（editable 安装，补丁层改动不砸环境缓存）。</p>
+
+<h3>档位与关键环境变量速查</h3>
+<table>
+  <tr><th>变量</th><th>默认</th><th>说明</th></tr>
+  <tr><td><code>PROFILE</code></td><td>fast</td><td><code>exact</code>=NVFP4 精确档（唯一无损，~47 tok/s）；<code>throughput</code>=fast 的高并发调优（配 <code>PARALLEL=8</code> 用）</td></tr>
+  <tr><td><code>TUNING</code></td><td>v1.1</td><td><code>v1.1-exact</code>：同样用 3-bit 模型但精确接受（评测/可复现场景，工具调用最稳，tool-eval-bench 93 vs 89）；<code>stock</code>：Hibana 原版 fast</td></tr>
+  <tr><td><code>VISION</code> / <code>VISION_MAX_PIXELS</code></td><td>1 / 4194304</td><td>视觉塔 0.84 GiB；4MP 上限预留 3 GiB 工作区（OCR 4MP 64/76 vs 1MP 63/76 字段；10 页 A4 扫描 50/50 vs 48/50）；不需要图设 0</td></tr>
+  <tr><td><code>DRAFT_VOCAB</code></td><td>98304</td><td><b>中文为主 → 建议 0</b>（全词表草稿，英文慢 ~12% 换非英文 +23%）</td></tr>
+  <tr><td><code>CONTEXT</code> / <code>PARALLEL</code> / <code>SPEC</code></td><td>262144 / 4 / 档位值</td><td>单请求最大上下文 / 并发解码数 / 每轮草稿数（0 关投机）</td></tr>
+  <tr><td><code>SSD</code> / <code>SSD_GIB</code></td><td>on / 100</td><td>NVMe 上的前缀缓存层，重启后已算过的长前缀可续用</td></tr>
+  <tr><td><code>RESTART</code></td><td>no</td><td>无人值守请设 <code>unless-stopped</code>（本次部署已设）</td></tr>
+  <tr><td><code>LOG_REQUESTS</code></td><td>1</td><td>每请求一行 JSON 性能日志（见 §8）</td></tr>
+  <tr><td><code>HOST</code>/<code>PORT</code></td><td>0.0.0.0/8888</td><td>8888 与其它 Spark 配方惯例冲突，先停一个</td></tr>
+</table>
+
+<h2 id="s7">7. 性能基线：速度与质量</h2>
+<h3>长上下文（v1.1.0，同机实测）</h3>
+<table>
+  <tr><th>已填充上下文</th><th class="num">0</th><th class="num">32K</th><th class="num">64K</th><th class="num">100K</th><th class="num">150K</th><th class="num">200K</th><th class="num">250K</th></tr>
+  <tr><td>解码 tok/s（v1.1）</td><td class="num">124.2</td><td class="num">104.2</td><td class="num">101.4</td><td class="num">94.1</td><td class="num">86.0</td><td class="num">72.1</td><td class="num">69.4</td></tr>
+  <tr><td>解码 tok/s（v1.2+，0005 生效）</td><td class="num" colspan="3">—</td><td class="num">101.0</td><td class="num">—</td><td class="num">—</td><td class="num">100.4</td></tr>
+  <tr><td>首 token 延迟（未命中缓存）</td><td class="num">1.0s</td><td class="num">11.1s</td><td class="num">22.5s</td><td class="num">35.2s</td><td class="num">53.5s</td><td class="num">74.7s</td><td class="num">86.6s</td></tr>
+</table>
+<p class="small">结论：解码随上下文退化温和（250K 仍有 ~100 tok/s），真正的成本在未命中的 prefill（~3,000–3,400 tok/s）——250K 新提示要等 80+ 秒首 token，命中前缀缓存则 0.18s。RULER 均分 96.3/94.0/96.4（32K/64K/128K），检索类 8 任务全 100。一个 agent 任务经 6 次压缩处理了约 900K token 的 RFC 并通过 24/25 隐藏检查（唯一失误：压缩摘要里凭空「引用」了一条不存在的需求）。</p>
+
+<h3>质量：fast 档的有损边界</h3>
+<ul>
+  <li>stock fast vs exact：GPQA-Diamond（带思考）81.8% vs 84.8%（99 题，p=0.51，不显著），回答长 18%。</li>
+  <li>agent 基准（dedene）：BFCL 单轮 87.2（TensorFold 85.8）；AgentDojo 受攻击下任务完成 77.5 vs 85.5；200 次注入攻击都只执行了 1 次。</li>
+  <li>v1.1 家族 tool-eval-bench：默认 89 / v1.1-exact 93 / v1.0.0 89（v1.4 均 86，同天对照）；GSM8K、MBPP、工具、AIME（各 20）三种模式相差 ≤1 题；30 个 agent 会话 replay：v1.0.0 循环 2 次，v1.1 两模式 0 次。</li>
+  <li>60 步链式计算 v1.4 5/5 全对；300 项清单可见回答循环 0/5（推理段内循环 2/5，守卫已兜底）。</li>
+</ul>
+
+<h2 id="s8">8. 本机实际部署记录与日常操作</h2>
+<div class="card">
+<b>实际落地配置（相对上游默认的改动）：</b>
+<ul>
+  <li><b>.env</b>：<code>HF_CACHE=/home/tattoo/.cache/huggingface</code>（与已停 vLLM 容器共用缓存，139 GB 主 checkpoint 直接复用）、<code>DATA_DIR=/home/tattoo/.cache/hibana-flashnext</code>、<code>RESTART=unless-stopped</code>、<code>HF_ENDPOINT=https://hf-mirror.com</code>（国内镜像，为 download 服务的 HF 下载改道；已在 compose.yaml 增加 <code>HF_ENDPOINT</code> 透传一行——上游 compose 未暴露该变量）。</li>
+  <li>3-bit 副本源仓库：<code>yemara/Qwen3.8-Flash-Next-NVFP4-sharar-w3-qad@5c4c62a62853</code>（328 个文件，51 GB）。</li>
+  <li>档位：全默认（<code>PROFILE=fast</code> + <code>TUNING=v1.1</code> + <code>VISION=1</code> + CONTEXT 262144 + SSD 前缀缓存 100 GiB）。</li>
+  <li>磁盘：缓存 635 GB 已在盘上，增量 ≈ 52 GB；本机 / 分区可用 1.1 TB。</li>
+</ul>
+<b>待办建议（部署验证后）：</b>中文为主要流量时，在 .env 加 <code>DRAFT_VOCAB=0</code> 重启一次（见 §4.2，中英文取舍得实测对比）；若要无损评测另起 <code>PROFILE=exact</code> 或 <code>TUNING=v1.1-exact</code>。
+</div>
+
+<h3>常用操作</h3>
+<pre><code>cd /home/tattoo/Qwen3.8-Flash-Next-Single-DGX-Spark-Ultrafast
+
+docker compose up -d --wait          # 启动（权重已就绪时不再下载）
+docker compose logs -f hibana        # 启动进度 / 每请求 JSON 性能日志
+docker compose down                  # 停止（60s SIGTERM 排空）
+docker compose up -d --build --wait  # 升级：git pull && --build
+python3 tools/check.py               # 自检：thinking、工具调用、流式、图像、速度
+python3 tools/check.py --needle 32000 131072   # 加测长上下文检索</code></pre>
+
+<h3>API 调用（OpenAI 兼容，端口 8888）</h3>
+<pre><code># 文本（thinking 默认开，reasoning 在 reasoning_content 字段返回）
+curl -s http://127.0.0.1:8888/v1/chat/completions -H 'Content-Type: application/json' -d '{
+  "model": "local-ai", "messages": [{"role": "user", "content": "你好"}],
+  "chat_template_kwargs": {"enable_thinking": false}}'
+
+# 图像：仅内联 base64（Anthropic 风格 image 块同样可用）
+IMG=$(base64 -w0 photo.jpg)
+curl -s http://127.0.0.1:8888/v1/chat/completions -H 'Content-Type: application/json' -d '{
+  "model": "local-ai", "chat_template_kwargs": {"enable_thinking": false},
+  "messages": [{"role": "user", "content": [
+    {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,'"$IMG"'"}},
+    {"type": "text", "text": "图里是什么？"}]}]}'</code></pre>
+<p class="small">任何 model id 都接受；未显式给 temperature 的聊天请求默认 temp 1.0 / top_p 0.95 / top_k 20（<code>/generate</code> 与 <code>/v1/completions</code> 保持贪心默认）。每请求 JSON 日志字段：<code>ttft_ms, prefill_ms, decode_tok_s, cached_tokens, spec_accept_rate, spec_rounds, finish_reason…</code>——直接用它调优，别信引擎启动日志的字节数。</p>
+
+<h2 id="s9">9. 局限、坑与参考文献</h2>
+<ul>
+  <li><b>独占整机</b>：Hibana 按空闲内存定 KV 池；服务时别的进程（包括另一个推理容器）都别吃内存/带宽，低于内存地板（12 GiB）服务自停。</li>
+  <li><b>API 无鉴权</b>监听 0.0.0.0，别暴露到公网。</li>
+  <li><b>非英文文本</b>：草稿词表短名单伤接受率（中文场景记得 <code>DRAFT_VOCAB=0</code>）。</li>
+  <li><b>回答里要出现字面 <code>&lt;/think&gt;</code></b> 可能被丢/改（#13），客户端自己插入。</li>
+  <li><b>SSD 缓存层恢复图像前缀</b>未验证；高并发图像 + CUDA 图未复测；video 不支持；无内存压力（请求回退）下的图像行为未测。</li>
+  <li>v1.1 家族 <b>prefill 略慢于 v1.0</b>（2K 提示 3,434 vs 3,786 tok/s）；调优空间已耗尽，进一步提速要改 Hibana kernel。</li>
+  <li><b>许可证</b>：配方 MIT；补丁随 Hibana 文件为 Apache-2.0；主权重 RadixArk NVFP4 自带许可；蒸馏草稿头 Qwen Community License 1.0。</li>
+</ul>
+
+<h3>参考</h3>
+<ul class="small">
+  <li>本仓库 README / docs/optimization-notes.md（v1.4.0，2026-11-30）/ RELEASE-NOTES-v1.2/1.3/1.4</li>
+  <li>Hibana（sharar-project/hibana，commit d474b74）与论文 arXiv:2611.10469（含 27.9→119.6 tok/s 消融、GPQA-Diamond 数据）</li>
+  <li>dedene/Hibana-Qwen3.8-Flash-Next-DGX-Spark（Docker 配方基座、patch 0001、TensorFold/exact 基准）</li>
+  <li>权重：RadixArk/Qwen3.8-Flash-Next-NVFP4；yemara/Qwen3.8-Flash-Next-NVFP4-sharar-w3-qad；prestonlogan/Qwen3.8-Flash-Next-MTP-Draft-Head</li>
+</ul>
+
+<footer>基于仓库 v1.4.0 全部一手文档（README、optimization-notes、compose.yaml、Dockerfile、patches）与本机部署实测编写 · 2026-12-01 · 数字均为上游在其 Spark 上的测量值，本机会话基准部署完成后另行补测。</footer>
+</div>
+</body>
+</html>
